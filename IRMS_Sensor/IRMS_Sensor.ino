@@ -91,14 +91,19 @@ static void feedbackAllOff() {
   rawStreamOn = false;
 }
 
+// 目前連線協商出的 MTU;預設 23 = 尚未協商。OTA:START 以此拒絕過小的連線。
+static volatile uint16_t negotiatedMtu = 23;
+
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *) override {
     deviceConnected = true;
+    negotiatedMtu = 23;
     if (currentState != STATE_ERROR) currentState = STATE_CONNECTED;
     Serial.println("[BLE] client connected");
   }
   void onDisconnect(BLEServer *) override {
     deviceConnected = false;
+    negotiatedMtu = 23;
     if (currentState != STATE_ERROR) currentState = STATE_ADVERTISING;
     // 安全:App 已無法下指令,強制靜音熄燈,避免蜂鳴器卡在長鳴
     feedbackAllOff();
@@ -113,6 +118,7 @@ class ServerCallbacks : public BLEServerCallbacks {
   // 所以這裡把協商結果直接印出來,不留給人猜。
   void onMtuChanged(BLEServer *, esp_ble_gatts_cb_param_t *param) override {
     const uint16_t mtu = param->mtu.mtu;
+    negotiatedMtu = mtu;
     Serial.print("[BLE] MTU negotiated: ");
     Serial.print(mtu);
     if (mtu < MTU_MIN_REQUIRED) {
@@ -174,6 +180,8 @@ class OtaControlCallbacks : public BLECharacteristicCallbacks {
       md5.trim();
 
       if (otaState == OTA_RECEIVING) { sendOtaStatus("OTA:ERROR:ALREADY_RUNNING"); return; }
+      // App 以 BLE_MTU-3 的分塊傳送;MTU 沒協商到就會被截成 20 bytes,韌體收到的是殘缺映像。
+      if (negotiatedMtu < BLE_MTU) { sendOtaStatus("OTA:ERROR:MTU_TOO_SMALL"); return; }
       if (total == 0 || md5.length() != 32) { sendOtaStatus("OTA:ERROR:BAD_START"); return; }
 
       if (!Update.begin(total)) {
@@ -439,6 +447,8 @@ static void Task_LED(void *) {
 // ─────────────────────────────────────────────────────────────
 void setup() {
   Serial.begin(115200);
+  Serial.print("[BOOT] reset reason: ");
+  Serial.println((int)esp_reset_reason());
   Wire.begin(PIN_SDA, PIN_SCL);
   Wire.setTimeOut(I2C_TIMEOUT_MS);
 
