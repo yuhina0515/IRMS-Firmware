@@ -44,12 +44,15 @@ constexpr uint16_t MTU_MIN_REQUIRED = PACKET_MAX_BYTES + 3;
 
 // 每次發新韌體都必須手動改這裡——App 端用這個字串跟裝置回報的版本比對,
 // 決定要不要提示更新(見 IRMS_App C2)。忘記改的後果是 App 誤判「已是最新」。
-#define IRMS_FW_VERSION "1.0.1-beta.2"
+#define IRMS_FW_VERSION "1.0.1-beta.3"
 
 // OTA 資料分塊在收滿這個門檻才發一次進度 notify,不是每個 BLE write 都發——
 // 一般韌體 ~1MB、單塊 ~120 bytes 的話逐塊回報會是八千多次 notify,在同一顆晶片上
 // 跟 Task_Comm 的 25Hz 感測推播搶 Bluedroid 的傳輸資源沒有必要。
 constexpr size_t OTA_PROGRESS_STEP_BYTES = 4096;
+constexpr uint32_t OTA_RESTART_DELAY_MS = 1000;   // after OTA:DONE, so it is actually sent
+constexpr uint32_t OTA_IDLE_TIMEOUT_MS  = 60000;  // a transfer with no data is dropped
+constexpr uint32_t OTA_CONFIRM_AFTER_MS = 3000;   // connected this long: keep the new image
 
 // ── 序列遙測(issue #2:桌上 ±180° 旋轉記錄)──
 // BLE notify 只在 App 連上時才送,所以「拿兩塊板子在桌上轉、把資料記下來」這件事

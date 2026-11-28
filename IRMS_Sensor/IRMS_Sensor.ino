@@ -17,6 +17,7 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <Update.h>
+#include <esp_ota_ops.h>
 #include "config.h"
 #include "imu.h"
 
@@ -54,6 +55,20 @@ static volatile OtaState otaState = OTA_IDLE;
 static size_t otaExpectedSize     = 0;
 static volatile size_t otaReceivedSize = 0;
 static size_t otaLastNotifiedSize = 0;
+static volatile uint32_t otaLastActivityMs = 0;
+static volatile uint32_t otaRestartAtMs = 0;  // non-zero: a verified image is waiting for the restart
+// Update is driven by the BLE callbacks and, on a timeout, by loop(); one at a time.
+static SemaphoreHandle_t xOtaMutex;
+
+struct OtaLock {
+  OtaLock() { xSemaphoreTake(xOtaMutex, portMAX_DELAY); }
+  ~OtaLock() { xSemaphoreGive(xOtaMutex); }
+};
+
+// The core would mark a new image valid before setup(). Keep it pending until a client has
+// connected: an image that boots but cannot be reached is then rolled back at the next reset.
+// extern "C" is required, the core declares this weak hook in a C file.
+extern "C" bool verifyRollbackLater() { return true; }
 
 static void sendOtaStatus(const char *msg) {
   if (pCharOtaStatus == nullptr) return;
@@ -110,7 +125,10 @@ class ServerCallbacks : public BLEServerCallbacks {
     // 安全:斷線發生在 OTA 傳輸中途時中止 Update——otadata 只有在 end() 成功時才會
     // 切換開機目標,所以這裡就算什麼都不做也不會變磚,但不 abort() 會讓 Update
     // 物件卡在半寫入狀態,擋住重新連線後的下一次 OTA:START。
-    otaReset();
+    {
+      OtaLock lock;
+      otaReset();
+    }
     Serial.println("[BLE] client disconnected — feedback outputs forced off");
   }
   // setMTU() 只是請求;真正生效的值由對端協商。App 端在 MTU 停在預設 23 時只會看到
@@ -169,6 +187,7 @@ class OtaControlCallbacks : public BLECharacteristicCallbacks {
     if (data.length() == 0) return;
     Serial.print("[OTA:CMD] ");
     Serial.println(data);
+    OtaLock lock;
 
     if (data.startsWith("OTA:START:")) {
       // 格式:OTA:START:<totalBytes>:<md5hex32> — md5 由 App 端在傳送前算好,
@@ -179,7 +198,18 @@ class OtaControlCallbacks : public BLECharacteristicCallbacks {
       String md5 = data.substring(sepAt + 1);
       md5.trim();
 
-      if (otaState == OTA_RECEIVING) { sendOtaStatus("OTA:ERROR:ALREADY_RUNNING"); return; }
+      if (otaState == OTA_RECEIVING || otaRestartAtMs != 0) {
+        sendOtaStatus("OTA:ERROR:ALREADY_RUNNING");
+        return;
+      }
+      // Writing a new image now would erase the one a rollback needs. A client that stays
+      // connected for OTA_CONFIRM_AFTER_MS clears this.
+      esp_ota_img_states_t imageState;
+      if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &imageState) == ESP_OK &&
+          imageState == ESP_OTA_IMG_PENDING_VERIFY) {
+        sendOtaStatus("OTA:ERROR:NOT_CONFIRMED_YET");
+        return;
+      }
       // App 以 BLE_MTU-3 的分塊傳送;MTU 沒協商到就會被截成 20 bytes,韌體收到的是殘缺映像。
       if (negotiatedMtu < BLE_MTU) { sendOtaStatus("OTA:ERROR:MTU_TOO_SMALL"); return; }
       if (total == 0 || md5.length() != 32) { sendOtaStatus("OTA:ERROR:BAD_START"); return; }
@@ -193,6 +223,7 @@ class OtaControlCallbacks : public BLECharacteristicCallbacks {
       otaExpectedSize = total;
       otaReceivedSize = 0;
       otaLastNotifiedSize = 0;
+      otaLastActivityMs = millis();
       otaState = OTA_RECEIVING;
       sendOtaStatus("OTA:READY");
       Serial.print("[OTA] start, expecting ");
@@ -208,10 +239,12 @@ class OtaControlCallbacks : public BLECharacteristicCallbacks {
       }
       // end() 不傳 true——保留「必須恰好收滿宣告的 size」這道檢查,不允許提早結束。
       if (Update.end()) {
+        otaState = OTA_IDLE;
         sendOtaStatus("OTA:DONE");
         Serial.println("[OTA] verified OK, rebooting into new firmware");
-        delay(300);  // 讓上面這則 notify 真的來得及送出去,不然 App 端永遠等不到 DONE
-        ESP.restart();
+        // Restarting here would block the BLE task: neither DONE nor the answer to this write
+        // would be sent, and the App would report a failure. loop() restarts instead.
+        otaRestartAtMs = millis() + OTA_RESTART_DELAY_MS;
       } else {
         char errBuf[80];
         snprintf(errBuf, sizeof(errBuf), "OTA:ERROR:%s", Update.errorString());
@@ -231,6 +264,7 @@ class OtaControlCallbacks : public BLECharacteristicCallbacks {
 
 class OtaDataCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *ch) override {
+    OtaLock lock;
     if (otaState != OTA_RECEIVING) return;  // OTA:START 之前或結束/中止之後的殘留分塊——忽略
 
     // 用 getData()/getLength() 而非 getValue():後者回傳 Arduino String,韌體二進位
@@ -248,6 +282,7 @@ class OtaDataCallbacks : public BLECharacteristicCallbacks {
     }
 
     otaReceivedSize += written;
+    otaLastActivityMs = millis();
     if (otaReceivedSize - otaLastNotifiedSize >= OTA_PROGRESS_STEP_BYTES ||
         otaReceivedSize == otaExpectedSize) {
       otaLastNotifiedSize = otaReceivedSize;
@@ -462,6 +497,7 @@ void setup() {
   digitalWrite(PIN_BUZZER, LOW);
 
   xAngleMutex = xSemaphoreCreateMutex();
+  xOtaMutex = xSemaphoreCreateMutex();
 
   BLEDevice::init(IRMS_DEVICE_NAME);
   BLEDevice::setMTU(BLE_MTU);
@@ -497,6 +533,37 @@ void setup() {
   xTaskCreatePinnedToCore(Task_LED, "LED", 2048, nullptr, 1, nullptr, 1);
 }
 
+// OTA housekeeping that must not run inside a BLE callback.
 void loop() {
-  vTaskDelay(portMAX_DELAY);  // FreeRTOS 任務接管,loop 閒置
+  static bool imageConfirmed = false;
+  static uint32_t connectedSinceMs = 0;
+  const uint32_t now = millis();
+
+  if (otaRestartAtMs != 0 && (int32_t)(now - otaRestartAtMs) >= 0) ESP.restart();
+
+  if (otaState == OTA_RECEIVING) {
+    OtaLock lock;
+    // Re-read under the lock: a chunk may have arrived since the check above.
+    if (otaState == OTA_RECEIVING && millis() - otaLastActivityMs > OTA_IDLE_TIMEOUT_MS) {
+      otaReset();
+      sendOtaStatus("OTA:ERROR:TIMEOUT");
+      Serial.println("[OTA] no data for too long, aborted");
+    }
+  }
+
+  if (!deviceConnected) {
+    connectedSinceMs = 0;
+  } else if (connectedSinceMs == 0) {
+    connectedSinceMs = now;
+  } else if (!imageConfirmed && now - connectedSinceMs >= OTA_CONFIRM_AFTER_MS) {
+    imageConfirmed = true;
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state;
+    if (esp_ota_get_state_partition(running, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY) {
+      esp_ota_mark_app_valid_cancel_rollback();
+      Serial.println("[OTA] new image confirmed by a client connection");
+    }
+  }
+
+  vTaskDelay(pdMS_TO_TICKS(100));
 }
