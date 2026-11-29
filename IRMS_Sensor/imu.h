@@ -31,6 +31,7 @@ public:
     if (!writeReg(0x6B, 0x00)) return false;  // PWR_MGMT_1:喚醒
     if (!writeReg(0x1B, 0x08)) return false;  // GYRO_CONFIG:±500 dps
     if (!writeReg(0x1C, 0x08)) return false;  // ACCEL_CONFIG:±4 g
+    if (!writeReg(0x1A, IMU_DLPF_CFG)) return false;  // CONFIG: low pass against vibration
     ready_ = true;
     return true;
   }
@@ -113,6 +114,48 @@ private:
   float offYaw_ = 0.0f;
 };
 
+/** 0..1: how far this sample's accelerometer can be taken as gravity. */
+inline float accelTrust(const ImuSample &s) {
+  const float g = sqrtf(s.rawAx * s.rawAx + s.rawAy * s.rawAy + s.rawAz * s.rawAz);
+  const float t = (ACCEL_TRUST_NONE - fabsf(g - 1.0f)) / (ACCEL_TRUST_NONE - ACCEL_TRUST_FULL);
+  return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+}
+
+/**
+ * Gravity direction in the sensor frame (the V: field): carried by the gyro, pulled toward the
+ * accelerometer only as far as accelTrust() allows. At rest it equals the accelerometer direction.
+ */
+class GravityFilter {
+public:
+  void reset(const ImuSample &s) { x_ = s.ax; y_ = s.ay; z_ = s.az; }
+
+  void update(const ImuSample &s, float dt) {
+    if (dt < 0.0f) dt = 0.0f;
+    if (dt > DT_CLAMP_S) dt = DT_CLAMP_S;
+    // A world-fixed vector seen from a body turning at w changes by (v x w) dt.
+    const float wx = s.gyroRollRate * DEG_TO_RAD;   // sensor X
+    const float wy = s.gyroPitchRate * DEG_TO_RAD;  // sensor Y
+    const float wz = s.gyroYawRate * DEG_TO_RAD;    // sensor Z
+    float x = x_ + (y_ * wz - z_ * wy) * dt;
+    float y = y_ + (z_ * wx - x_ * wz) * dt;
+    float z = z_ + (x_ * wy - y_ * wx) * dt;
+    const float k = accelTrust(s) * dt / (GRAVITY_TAU_S + dt);
+    x += k * (s.ax - x);
+    y += k * (s.ay - y);
+    z += k * (s.az - z);
+    const float n = sqrtf(x * x + y * y + z * z);
+    if (n < 1e-3f) { reset(s); return; }
+    x_ = x / n; y_ = y / n; z_ = z / n;
+  }
+
+  float x() const { return x_; }
+  float y() const { return y_; }
+  float z() const { return z_; }
+
+private:
+  float x_ = 0.0f, y_ = 0.0f, z_ = 1.0f;
+};
+
 /** 單一肢段的 Pitch/Roll 互補濾波器 */
 class ComplementaryFilter {
 public:
@@ -126,8 +169,9 @@ public:
   void update(const ImuSample &s, float dt) {
     if (dt < 0.0f) dt = 0.0f;
     if (dt > DT_CLAMP_S) dt = DT_CLAMP_S;
-    pitch_ = FILTER_ALPHA * (pitch_ + s.gyroPitchRate * dt) + (1.0f - FILTER_ALPHA) * s.accPitch;
-    roll_  = FILTER_ALPHA * (roll_  + s.gyroRollRate  * dt) + (1.0f - FILTER_ALPHA) * s.accRoll;
+    const float w = (1.0f - FILTER_ALPHA) * accelTrust(s);  // no accel pull during an impact
+    pitch_ = (1.0f - w) * (pitch_ + s.gyroPitchRate * dt) + w * s.accPitch;
+    roll_  = (1.0f - w) * (roll_  + s.gyroRollRate  * dt) + w * s.accRoll;
   }
 
   float pitch() const { return pitch_; }
