@@ -90,12 +90,15 @@ static void otaReset() {
 volatile bool goalBeepRequest = false;  // 達標雙響請求(Task_LED 消費)
 volatile bool alarmActive = false;      // 超限警報狀態(雙響結束後據此恢復蜂鳴器)
 volatile bool rawStreamOn = false;      // CMD:RAW_ON 開啟的 G: 封包(預設關,斷線即關)
+volatile bool serialRawOn = false;      // serial 'R' on, 'r' off: mirror G: for desk tests
 
 // ── 感測物件 ──
 static Mpu6050 imuThigh(ADDR_THIGH);
 static Mpu6050 imuShin(ADDR_SHIN);
 static ComplementaryFilter filtThigh;
 static ComplementaryFilter filtShin;
+static GravityFilter gravThigh;
+static GravityFilter gravShin;
 
 // ── 安全:關閉所有回饋輸出(斷線 / 開機時)──
 static void feedbackAllOff() {
@@ -308,8 +311,8 @@ static void Task_Sensor(void *) {
   imuThigh.calibrate(CALIB_SAMPLES);
   imuShin.calibrate(CALIB_SAMPLES);
   ImuSample s1, s2;
-  if (imuThigh.read(s1)) filtThigh.reset(s1);
-  if (imuShin.read(s2)) filtShin.reset(s2);
+  if (imuThigh.read(s1)) { filtThigh.reset(s1); gravThigh.reset(s1); }
+  if (imuShin.read(s2)) { filtShin.reset(s2); gravShin.reset(s2); }
 
   uint32_t lastMs = millis();
   int failCount = 0;
@@ -324,8 +327,10 @@ static void Task_Sensor(void *) {
 
     if (r1 && r2) {
       failCount = 0;
-      filtThigh.update(s1, dt);
-      filtShin.update(s2, dt);
+      gravThigh.update(s1, dt);
+      gravShin.update(s2, dt);
+      filtThigh.update(s1, dt, gravThigh.trust(s1));
+      filtShin.update(s2, dt, gravShin.trust(s2));
 
       LegAngles a;
       a.thigh     = filtThigh.pitch();
@@ -334,8 +339,8 @@ static void Task_Sensor(void *) {
       a.thighRoll = filtThigh.roll();
       a.shinRoll  = filtShin.roll();
       a.kneeRoll  = fabsf(a.thighRoll - a.shinRoll);
-      a.thighX = s1.ax; a.thighY = s1.ay; a.thighZ = s1.az;
-      a.shinX = s2.ax;  a.shinY = s2.ay;  a.shinZ = s2.az;
+      a.thighX = gravThigh.x(); a.thighY = gravThigh.y(); a.thighZ = gravThigh.z();
+      a.shinX = gravShin.x();   a.shinY = gravShin.y();   a.shinZ = gravShin.z();
       a.thighGyro[0] = s1.gyroRollRate; a.thighGyro[1] = s1.gyroPitchRate; a.thighGyro[2] = s1.gyroYawRate;
       a.shinGyro[0]  = s2.gyroRollRate; a.shinGyro[1]  = s2.gyroPitchRate; a.shinGyro[2]  = s2.gyroYawRate;
       a.thighAcc[0] = s1.rawAx; a.thighAcc[1] = s1.rawAy; a.thighAcc[2] = s1.rawAz;
@@ -360,6 +365,8 @@ static void Task_Sensor(void *) {
       if (re1 && re2 && imuThigh.read(s1) && imuShin.read(s2)) {
         filtThigh.reset(s1);
         filtShin.reset(s2);
+        gravThigh.reset(s1);
+        gravShin.reset(s2);
         failCount = 0;
       }
       lastMs = millis();  // 復原耗時不得計入下一筆 dt
@@ -389,7 +396,8 @@ static void Task_Comm(void *) {
         if (xSemaphoreTake(xAngleMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
           a = latestAngles;
           xSemaphoreGive(xAngleMutex);
-          if (rawStreamOn && deviceConnected && otaState != OTA_RECEIVING) {
+          const bool bleRaw = rawStreamOn && deviceConnected && otaState != OTA_RECEIVING;
+          if (bleRaw || serialRawOn) {
             const int rawLen = snprintf(rawBuf, sizeof(rawBuf),
                                         "G:%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.3f/%.3f/%.3f/%.3f/%.3f/%.3f",
                                         a.thighGyro[0], a.thighGyro[1], a.thighGyro[2],
@@ -397,8 +405,15 @@ static void Task_Comm(void *) {
                                         a.thighAcc[0], a.thighAcc[1], a.thighAcc[2],
                                         a.shinAcc[0], a.shinAcc[1], a.shinAcc[2]);
             if (rawLen > 0 && rawLen < (int)sizeof(rawBuf)) {
-              pCharAngleTx->setValue((uint8_t *)rawBuf, rawLen);
-              pCharAngleTx->notify();
+              if (bleRaw) {
+                pCharAngleTx->setValue((uint8_t *)rawBuf, rawLen);
+                pCharAngleTx->notify();
+              }
+              if (serialRawOn) {
+                Serial.print(millis());
+                Serial.print('	');
+                Serial.println(rawBuf);
+              }
             }
           }
           len = snprintf(buf, sizeof(buf),
@@ -540,6 +555,12 @@ void loop() {
   const uint32_t now = millis();
 
   if (otaRestartAtMs != 0 && (int32_t)(now - otaRestartAtMs) >= 0) ESP.restart();
+
+  while (Serial.available() > 0) {
+    const int c = Serial.read();
+    if (c == 'R') serialRawOn = true;
+    if (c == 'r') serialRawOn = false;
+  }
 
   if (otaState == OTA_RECEIVING) {
     OtaLock lock;

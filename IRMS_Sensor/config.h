@@ -87,8 +87,20 @@ constexpr uint32_t RECOVER_WAIT_MS  = 1000;  // I2C 復原後的穩定等待
 
 // ── 濾波與校準 ──
 constexpr float FILTER_ALPHA   = 0.85f;  // 互補濾波:陀螺儀積分權重
-constexpr float GYRO_LSB_500   = 65.5f;  // ±500 dps 靈敏度 (LSB/dps)
-constexpr float ACCEL_LSB_4G   = 8192.0f; // ±4 g 靈敏度 (LSB/g)
+constexpr float GYRO_LSB_1000  = 32.8f;   // ±1000 dps 靈敏度 (LSB/dps)
+constexpr float ACCEL_LSB_8G   = 4096.0f; // ±8 g 靈敏度 (LSB/g)
 constexpr int   CALIB_SAMPLES  = 200;    // 開機零點校準取樣數
 constexpr float DT_CLAMP_S     = 0.2f;   // dt 上限:任何停頓後防積分尖峰
+// Impact rejection. A stomp adds linear acceleration, so the accelerometer no longer points along
+// gravity. It is trusted fully while its magnitude is within FULL of the sensor's own resting
+// magnitude, not at all beyond NONE, linearly in between. The resting magnitude is not 1 g: the
+// shin unit reads 1.15 g lying still (2026-11-29), and it changes with orientation, so it is
+// learned whenever the sensor is not rotating.
+constexpr float ACCEL_TRUST_FULL = 0.10f;  // g
+constexpr float ACCEL_TRUST_NONE = 0.25f;  // g
+constexpr float GRAVITY_TAU_S    = 0.5f;   // time constant of the accelerometer correction
+constexpr float REST_RATE_DPS    = 10.0f;  // below this rotation rate the rest magnitude is learned
+constexpr float REST_MAX_DEV     = 0.25f;  // g from 1; larger readings are never taken as rest
+constexpr float REST_TAU_S       = 1.0f;   // slow, so a short impact barely moves it
+constexpr uint8_t IMU_DLPF_CFG   = 3;      // on-chip low pass: accel 44 Hz, gyro 42 Hz
 constexpr int   I2C_FAIL_LIMIT = 5;      // 連續讀取失敗即進入錯誤/復原流程

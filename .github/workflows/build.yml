@@ -9,3 +9,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/compile
+        id: compile
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: ${{ steps.compile.outputs.bin }}
