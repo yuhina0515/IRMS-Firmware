@@ -114,20 +114,28 @@ private:
   float offYaw_ = 0.0f;
 };
 
-/** 0..1: how far this sample's accelerometer can be taken as gravity. */
-inline float accelTrust(const ImuSample &s) {
-  const float g = sqrtf(s.rawAx * s.rawAx + s.rawAy * s.rawAy + s.rawAz * s.rawAz);
-  const float t = (ACCEL_TRUST_NONE - fabsf(g - 1.0f)) / (ACCEL_TRUST_NONE - ACCEL_TRUST_FULL);
-  return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+inline float accelMagnitude(const ImuSample &s) {
+  return sqrtf(s.rawAx * s.rawAx + s.rawAy * s.rawAy + s.rawAz * s.rawAz);
 }
 
 /**
  * Gravity direction in the sensor frame (the V: field): carried by the gyro, pulled toward the
- * accelerometer only as far as accelTrust() allows. At rest it equals the accelerometer direction.
+ * accelerometer only as far as trust() allows. At rest it equals the accelerometer direction.
  */
 class GravityFilter {
 public:
-  void reset(const ImuSample &s) { x_ = s.ax; y_ = s.ay; z_ = s.az; }
+  void reset(const ImuSample &s) {
+    x_ = s.ax; y_ = s.ay; z_ = s.az;
+    const float g = accelMagnitude(s);
+    rest_ = fabsf(g - 1.0f) < REST_MAX_DEV ? g : 1.0f;
+  }
+
+  /** 0..1: how far this sample's accelerometer can be taken as gravity. */
+  float trust(const ImuSample &s) const {
+    const float off = fabsf(accelMagnitude(s) - rest_);
+    const float t = (ACCEL_TRUST_NONE - off) / (ACCEL_TRUST_NONE - ACCEL_TRUST_FULL);
+    return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+  }
 
   void update(const ImuSample &s, float dt) {
     if (dt < 0.0f) dt = 0.0f;
@@ -139,7 +147,13 @@ public:
     float x = x_ + (y_ * wz - z_ * wy) * dt;
     float y = y_ + (z_ * wx - x_ * wz) * dt;
     float z = z_ + (x_ * wy - y_ * wx) * dt;
-    const float k = accelTrust(s) * dt / (GRAVITY_TAU_S + dt);
+    const float g = accelMagnitude(s);
+    const float rate2 = s.gyroRollRate * s.gyroRollRate + s.gyroPitchRate * s.gyroPitchRate +
+                        s.gyroYawRate * s.gyroYawRate;
+    if (rate2 < REST_RATE_DPS * REST_RATE_DPS && fabsf(g - 1.0f) < REST_MAX_DEV) {
+      rest_ += (g - rest_) * dt / (REST_TAU_S + dt);
+    }
+    const float k = trust(s) * dt / (GRAVITY_TAU_S + dt);
     x += k * (s.ax - x);
     y += k * (s.ay - y);
     z += k * (s.az - z);
@@ -154,6 +168,7 @@ public:
 
 private:
   float x_ = 0.0f, y_ = 0.0f, z_ = 1.0f;
+  float rest_ = 1.0f;  // g read while not rotating
 };
 
 /** 單一肢段的 Pitch/Roll 互補濾波器 */
@@ -166,10 +181,10 @@ public:
   }
 
   /** 融合一筆樣本。dt 以 DT_CLAMP_S 夾限,任何停頓後都不會產生積分尖峰。 */
-  void update(const ImuSample &s, float dt) {
+  void update(const ImuSample &s, float dt, float accelTrust) {
     if (dt < 0.0f) dt = 0.0f;
     if (dt > DT_CLAMP_S) dt = DT_CLAMP_S;
-    const float w = (1.0f - FILTER_ALPHA) * accelTrust(s);  // no accel pull during an impact
+    const float w = (1.0f - FILTER_ALPHA) * accelTrust;  // no accel pull during an impact
     pitch_ = (1.0f - w) * (pitch_ + s.gyroPitchRate * dt) + w * s.accPitch;
     roll_  = (1.0f - w) * (roll_  + s.gyroRollRate  * dt) + w * s.accRoll;
   }

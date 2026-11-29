@@ -327,10 +327,10 @@ static void Task_Sensor(void *) {
 
     if (r1 && r2) {
       failCount = 0;
-      filtThigh.update(s1, dt);
-      filtShin.update(s2, dt);
       gravThigh.update(s1, dt);
       gravShin.update(s2, dt);
+      filtThigh.update(s1, dt, gravThigh.trust(s1));
+      filtShin.update(s2, dt, gravShin.trust(s2));
 
       LegAngles a;
       a.thigh     = filtThigh.pitch();
