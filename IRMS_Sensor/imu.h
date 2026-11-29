@@ -24,13 +24,13 @@ class Mpu6050 {
 public:
   explicit Mpu6050(uint8_t addr) : addr_(addr) {}
 
-  /** 喚醒 + 設定量程(gyro ±500dps / accel ±4g)。每步檢查 I2C 回應。 */
+  /** 喚醒 + 設定量程(gyro ±1000dps / accel ±8g)。每步檢查 I2C 回應。 */
   bool begin() {
     Wire.beginTransmission(addr_);
     if (Wire.endTransmission(true) != 0) return false;
     if (!writeReg(0x6B, 0x00)) return false;  // PWR_MGMT_1:喚醒
-    if (!writeReg(0x1B, 0x08)) return false;  // GYRO_CONFIG:±500 dps
-    if (!writeReg(0x1C, 0x08)) return false;  // ACCEL_CONFIG:±4 g
+    if (!writeReg(0x1B, 0x10)) return false;  // GYRO_CONFIG:±1000 dps
+    if (!writeReg(0x1C, 0x10)) return false;  // ACCEL_CONFIG:±8 g
     if (!writeReg(0x1A, IMU_DLPF_CFG)) return false;  // CONFIG: low pass against vibration
     ready_ = true;
     return true;
@@ -63,13 +63,13 @@ public:
     out.az = az / norm;
     out.accPitch      = atan2f((float)ay, (float)az) * 180.0f / PI;
     out.accRoll       = atan2f((float)ax, (float)az) * 180.0f / PI;
-    // 軸向對應(2026-06-11 審計修正):Pitch 繞 Y 軸→gy、Roll 繞 X 軸→gx
-    out.gyroPitchRate = (float)gy / GYRO_LSB_500 - offPitch_;
-    out.gyroRollRate  = (float)gx / GYRO_LSB_500 - offRoll_;
-    out.gyroYawRate   = (float)gz / GYRO_LSB_500 - offYaw_;
-    out.rawAx = ax / ACCEL_LSB_4G;
-    out.rawAy = ay / ACCEL_LSB_4G;
-    out.rawAz = az / ACCEL_LSB_4G;
+    // Sensor axes: gyroRollRate is gx, gyroPitchRate is gy (names kept; the G: packet order uses them).
+    out.gyroPitchRate = (float)gy / GYRO_LSB_1000 - offPitch_;
+    out.gyroRollRate  = (float)gx / GYRO_LSB_1000 - offRoll_;
+    out.gyroYawRate   = (float)gz / GYRO_LSB_1000 - offYaw_;
+    out.rawAx = ax / ACCEL_LSB_8G;
+    out.rawAy = ay / ACCEL_LSB_8G;
+    out.rawAz = az / ACCEL_LSB_8G;
     return true;
   }
 
@@ -185,8 +185,10 @@ public:
     if (dt < 0.0f) dt = 0.0f;
     if (dt > DT_CLAMP_S) dt = DT_CLAMP_S;
     const float w = (1.0f - FILTER_ALPHA) * accelTrust;  // no accel pull during an impact
-    pitch_ = (1.0f - w) * (pitch_ + s.gyroPitchRate * dt) + w * s.accPitch;
-    roll_  = (1.0f - w) * (roll_  + s.gyroRollRate  * dt) + w * s.accRoll;
+    // accPitch = atan2(ay, az) turns with +gx and accRoll = atan2(ax, az) with -gy (MPU6050 axes,
+    // confirmed on the device 2026-11-29; they were wired the other way round before).
+    pitch_ = (1.0f - w) * (pitch_ + s.gyroRollRate  * dt) + w * s.accPitch;
+    roll_  = (1.0f - w) * (roll_  - s.gyroPitchRate * dt) + w * s.accRoll;
   }
 
   float pitch() const { return pitch_; }

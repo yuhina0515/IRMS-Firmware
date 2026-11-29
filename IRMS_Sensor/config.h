@@ -87,8 +87,8 @@ constexpr uint32_t RECOVER_WAIT_MS  = 1000;  // I2C 復原後的穩定等待
 
 // ── 濾波與校準 ──
 constexpr float FILTER_ALPHA   = 0.85f;  // 互補濾波:陀螺儀積分權重
-constexpr float GYRO_LSB_500   = 65.5f;  // ±500 dps 靈敏度 (LSB/dps)
-constexpr float ACCEL_LSB_4G   = 8192.0f; // ±4 g 靈敏度 (LSB/g)
+constexpr float GYRO_LSB_1000  = 32.8f;   // ±1000 dps 靈敏度 (LSB/dps)
+constexpr float ACCEL_LSB_8G   = 4096.0f; // ±8 g 靈敏度 (LSB/g)
 constexpr int   CALIB_SAMPLES  = 200;    // 開機零點校準取樣數
 constexpr float DT_CLAMP_S     = 0.2f;   // dt 上限:任何停頓後防積分尖峰
 // Impact rejection. A stomp adds linear acceleration, so the accelerometer no longer points along
